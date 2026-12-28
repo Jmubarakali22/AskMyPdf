@@ -25,7 +25,7 @@ DATABASE_DIR = Path("database")
 DEFAULT_DB_PATH = DATABASE_DIR / "chat_history.db"
 DEFAULT_LLM_MODEL = "qwen2.5:1.5b"
 DEFAULT_GROQ_MODEL = "llama-3.1-8b-instant"
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
