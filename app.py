@@ -1441,7 +1441,7 @@ def main() -> None:
             f'<div class="amp-stats-row">'
             f'<span class="amp-pill amp-pill-accent">{html.escape(scope_label)}</span>'
             f'<span class="amp-pill">{vector_store.total_chunks} chunks</span>'
-            f'<span class="amp-pill">{html.escape(settings["model_name"])}</span>'
+            f'<span class="amp-pill">{html.escape("Groq (auto)" if settings["model_name"] == "auto" else settings["model_name"])}</span>'
             f'<span class="amp-pill">{html.escape(session_meta["title"])}</span>'
             f"</div>",
             unsafe_allow_html=True,

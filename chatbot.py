@@ -24,10 +24,20 @@ import requests
 DATABASE_DIR = Path("database")
 DEFAULT_DB_PATH = DATABASE_DIR / "chat_history.db"
 DEFAULT_LLM_MODEL = "qwen2.5:1.5b"
-DEFAULT_GROQ_MODEL = "llama-3.1-8b-instant"
+DEFAULT_GROQ_MODEL = "auto"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
+PREFERRED_GROQ_MODELS = (
+    "llama-3.3-70b-versatile",
+    "openai/gpt-oss-20b",
+    "openai/gpt-oss-120b",
+    "qwen/qwen3-32b",
+    "gemma2-9b-it",
+    "llama-3.1-8b-instant",
+)
+_GROQ_SKIP_KEYWORDS = ("whisper", "tts", "playai", "guard", "embed", "rerank", "orpheus", "safeguard")
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 SYSTEM_PROMPT = (
@@ -451,6 +461,38 @@ class RAGChatbot:
                 f"Details: {exc}"
             ) from exc
 
+    def _discover_groq_model(self, api_key: str) -> str:
+        """Query Groq's /models endpoint and pick the best active chat model."""
+        try:
+            resp = requests.get(
+                GROQ_MODELS_URL,
+                headers={"Authorization": f"Bearer {api_key}"},
+                timeout=15,
+            )
+            if resp.status_code != 200:
+                return PREFERRED_GROQ_MODELS[0]
+            data = resp.json().get("data", [])
+            active_ids = [
+                str(item.get("id", "")).strip()
+                for item in data
+                if item.get("id") and item.get("active", True)
+            ]
+            chat_ids = [
+                mid
+                for mid in active_ids
+                if not any(kw in mid.lower() for kw in _GROQ_SKIP_KEYWORDS)
+            ]
+            for preferred in PREFERRED_GROQ_MODELS:
+                if preferred in chat_ids:
+                    return preferred
+            if chat_ids:
+                return chat_ids[0]
+            if active_ids:
+                return active_ids[0]
+        except Exception:
+            pass
+        return PREFERRED_GROQ_MODELS[0]
+
     def _stream_groq(self, messages: List[Dict[str, str]]) -> Generator[str, None, None]:
         api_key = _get_secret("GROQ_API_KEY")
         if not api_key:
@@ -462,43 +504,56 @@ class RAGChatbot:
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
-        payload = {
-            "model": self.model_name,
-            "messages": messages,
-            "temperature": self.temperature,
-            "stream": True,
-        }
-        try:
-            with requests.post(
-                GROQ_API_URL,
-                headers=headers,
-                json=payload,
-                stream=True,
-                timeout=60,
-            ) as resp:
-                if resp.status_code != 200:
-                    raise RuntimeError(f"Groq API error ({resp.status_code}): {resp.text[:300]}")
-                for raw_line in resp.iter_lines(decode_unicode=True):
-                    if not raw_line or not raw_line.startswith("data:"):
-                        continue
-                    data_str = raw_line[5:].strip()
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        event = json.loads(data_str)
-                        delta = (
-                            event.get("choices", [{}])[0]
-                            .get("delta", {})
-                            .get("content", "")
-                        )
-                        if delta:
-                            yield delta
-                    except (json.JSONDecodeError, IndexError, KeyError):
-                        continue
-        except RuntimeError:
-            raise
-        except Exception as exc:
-            raise RuntimeError(f"Failed to reach Groq API: {exc}") from exc
+        chosen_model = self.model_name
+        if not chosen_model or chosen_model == "auto":
+            chosen_model = self._discover_groq_model(api_key)
+
+        attempted: List[str] = []
+        for attempt in range(2):
+            attempted.append(chosen_model)
+            payload = {
+                "model": chosen_model,
+                "messages": messages,
+                "temperature": self.temperature,
+                "stream": True,
+            }
+            try:
+                with requests.post(
+                    GROQ_API_URL,
+                    headers=headers,
+                    json=payload,
+                    stream=True,
+                    timeout=60,
+                ) as resp:
+                    if resp.status_code == 404 and attempt == 0 and "model" in resp.text.lower():
+                        fallback_model = self._discover_groq_model(api_key)
+                        if fallback_model not in attempted:
+                            chosen_model = fallback_model
+                            continue
+                    if resp.status_code != 200:
+                        raise RuntimeError(f"Groq API error ({resp.status_code}): {resp.text[:300]}")
+                    for raw_line in resp.iter_lines(decode_unicode=True):
+                        if not raw_line or not raw_line.startswith("data:"):
+                            continue
+                        data_str = raw_line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            event = json.loads(data_str)
+                            delta = (
+                                event.get("choices", [{}])[0]
+                                .get("delta", {})
+                                .get("content", "")
+                            )
+                            if delta:
+                                yield delta
+                        except (json.JSONDecodeError, IndexError, KeyError):
+                            continue
+                    return
+            except RuntimeError:
+                raise
+            except Exception as exc:
+                raise RuntimeError(f"Failed to reach Groq API: {exc}") from exc
 
     def _stream_gemini(self, messages: List[Dict[str, str]]) -> Generator[str, None, None]:
         api_key = _get_secret("GEMINI_API_KEY")
