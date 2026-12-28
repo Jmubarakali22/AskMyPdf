@@ -1,13 +1,17 @@
 """AI question-answering and SQLite chat history module.
 
 Combines:
-  1. ChatHistoryDB  - persistent multi-session conversation storage in SQLite
-  2. RAGChatbot     - local LLM execution via Ollama (default: qwen2.5:1.5b)
+  1. ChatHistoryDB  - persistent per-user multi-session storage in SQLite
+  2. RAGChatbot     - unified RAG streaming client supporting:
+       - Local Ollama (default when running locally: qwen2.5:1.5b)
+       - Groq API     (free cloud fallback via GROQ_API_KEY)
+       - Gemini API   (free cloud fallback via GEMINI_API_KEY)
 """
 
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import uuid
 from datetime import datetime
@@ -15,10 +19,16 @@ from pathlib import Path
 from typing import Dict, Generator, List, Optional, Sequence, Tuple
 
 import ollama
+import requests
 
 DATABASE_DIR = Path("database")
 DEFAULT_DB_PATH = DATABASE_DIR / "chat_history.db"
 DEFAULT_LLM_MODEL = "qwen2.5:1.5b"
+DEFAULT_GROQ_MODEL = "llama-3.1-8b-instant"
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+
+GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 SYSTEM_PROMPT = (
     "You are an accurate, helpful PDF Question Answering assistant. "
@@ -250,6 +260,24 @@ def _extract_stream_text(chunk: object) -> str:
     return ""
 
 
+def _get_secret(key: str) -> Optional[str]:
+    """Read an API key/config from environment variables or Streamlit secrets."""
+    env_val = os.environ.get(key)
+    if env_val and str(env_val).strip():
+        return str(env_val).strip()
+
+    try:
+        import streamlit as st
+
+        if key in st.secrets:
+            sec_val = str(st.secrets[key]).strip()
+            if sec_val:
+                return sec_val
+    except Exception:
+        pass
+    return None
+
+
 def check_ollama_status(target_model: str = DEFAULT_LLM_MODEL) -> Dict:
     """Check whether Ollama is reachable and which local models are installed."""
     try:
@@ -277,6 +305,38 @@ def check_ollama_status(target_model: str = DEFAULT_LLM_MODEL) -> Dict:
             "installed_models": [],
             "error": str(exc),
         }
+
+
+def check_backend_status(target_ollama_model: str = DEFAULT_LLM_MODEL) -> Dict:
+    """Inspect all supported LLM backends (Ollama, Groq, Gemini) and pick the best active one."""
+    ollama_status = check_ollama_status(target_ollama_model)
+    groq_key = _get_secret("GROQ_API_KEY")
+    gemini_key = _get_secret("GEMINI_API_KEY")
+    groq_model = _get_secret("GROQ_MODEL") or DEFAULT_GROQ_MODEL
+    gemini_model = _get_secret("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL
+
+    available_providers: List[str] = []
+    if ollama_status["running"] and ollama_status["installed_models"]:
+        available_providers.append("ollama")
+    if groq_key:
+        available_providers.append("groq")
+    if gemini_key:
+        available_providers.append("gemini")
+
+    active_provider = available_providers[0] if available_providers else None
+    return {
+        "active_provider": active_provider,
+        "available_providers": available_providers,
+        "ollama": ollama_status,
+        "groq_configured": bool(groq_key),
+        "groq_model": groq_model,
+        "gemini_configured": bool(gemini_key),
+        "gemini_model": gemini_model,
+        # Keep backward-compatible top-level flags
+        "running": active_provider is not None,
+        "model_ready": active_provider is not None,
+        "installed_models": ollama_status["installed_models"],
+    }
 
 
 def format_context(retrieved_chunks: Sequence[Dict]) -> str:
@@ -323,17 +383,19 @@ def group_page_references(sources: Sequence[Dict]) -> List[Tuple[str, List[int]]
 
 
 class RAGChatbot:
-    """Generates context-grounded answers using a locally running Ollama LLM."""
+    """Generates context-grounded answers using Ollama, Groq, or Google Gemini."""
 
     def __init__(
         self,
         model_name: str = DEFAULT_LLM_MODEL,
         temperature: float = 0.2,
         history_turns: int = 4,
+        provider: str = "ollama",
     ) -> None:
         self.model_name = model_name
         self.temperature = temperature
         self.history_turns = history_turns
+        self.provider = (provider or "ollama").lower()
 
     def build_messages(
         self,
@@ -362,21 +424,7 @@ class RAGChatbot:
         messages.append({"role": "user", "content": user_prompt})
         return messages
 
-    def stream_answer(
-        self,
-        question: str,
-        retrieved_chunks: Sequence[Dict],
-        chat_history: Optional[Sequence[Dict]] = None,
-    ) -> Generator[str, None, None]:
-        """Yield response tokens incrementally from Ollama for streaming UI output."""
-        if not retrieved_chunks:
-            yield (
-                "I could not find relevant content in the currently selected PDF documents. "
-                "Please upload and index a PDF, or try rephrasing your question."
-            )
-            return
-
-        messages = self.build_messages(question, retrieved_chunks, chat_history)
+    def _stream_ollama(self, messages: List[Dict[str, str]]) -> Generator[str, None, None]:
         try:
             stream = ollama.chat(
                 model=self.model_name,
@@ -398,10 +446,150 @@ class RAGChatbot:
             raise RuntimeError(f"Ollama returned an error: {error_msg}") from exc
         except Exception as exc:
             raise RuntimeError(
-                "Could not connect to Ollama. Make sure Ollama is installed and running, "
-                f"and that the model '{self.model_name}' is pulled (`ollama pull {self.model_name}`). "
+                "Could not connect to Ollama. Make sure Ollama is running locally, "
+                "or add `GROQ_API_KEY` / `GEMINI_API_KEY` in Streamlit Secrets for cloud hosting. "
                 f"Details: {exc}"
             ) from exc
+
+    def _stream_groq(self, messages: List[Dict[str, str]]) -> Generator[str, None, None]:
+        api_key = _get_secret("GROQ_API_KEY")
+        if not api_key:
+            raise RuntimeError(
+                "GROQ_API_KEY is not configured. Add `GROQ_API_KEY` to Streamlit Secrets "
+                "or environment variables."
+            )
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": self.model_name,
+            "messages": messages,
+            "temperature": self.temperature,
+            "stream": True,
+        }
+        try:
+            with requests.post(
+                GROQ_API_URL,
+                headers=headers,
+                json=payload,
+                stream=True,
+                timeout=60,
+            ) as resp:
+                if resp.status_code != 200:
+                    raise RuntimeError(f"Groq API error ({resp.status_code}): {resp.text[:300]}")
+                for raw_line in resp.iter_lines(decode_unicode=True):
+                    if not raw_line or not raw_line.startswith("data:"):
+                        continue
+                    data_str = raw_line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        event = json.loads(data_str)
+                        delta = (
+                            event.get("choices", [{}])[0]
+                            .get("delta", {})
+                            .get("content", "")
+                        )
+                        if delta:
+                            yield delta
+                    except (json.JSONDecodeError, IndexError, KeyError):
+                        continue
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(f"Failed to reach Groq API: {exc}") from exc
+
+    def _stream_gemini(self, messages: List[Dict[str, str]]) -> Generator[str, None, None]:
+        api_key = _get_secret("GEMINI_API_KEY")
+        if not api_key:
+            raise RuntimeError(
+                "GEMINI_API_KEY is not configured. Add `GEMINI_API_KEY` to Streamlit Secrets "
+                "or environment variables."
+            )
+
+        system_text = ""
+        contents: List[Dict] = []
+        for msg in messages:
+            role = msg.get("role")
+            text = msg.get("content", "")
+            if role == "system":
+                system_text = text
+            elif role in ("user", "assistant"):
+                contents.append(
+                    {
+                        "role": "user" if role == "user" else "model",
+                        "parts": [{"text": text}],
+                    }
+                )
+
+        payload: Dict = {
+            "contents": contents,
+            "generationConfig": {"temperature": self.temperature},
+        }
+        if system_text:
+            payload["system_instruction"] = {"parts": [{"text": system_text}]}
+
+        url = f"{GEMINI_API_BASE}/{self.model_name}:streamGenerateContent?alt=sse"
+        headers = {
+            "x-goog-api-key": api_key,
+            "Content-Type": "application/json",
+        }
+        try:
+            with requests.post(
+                url,
+                headers=headers,
+                json=payload,
+                stream=True,
+                timeout=60,
+            ) as resp:
+                if resp.status_code != 200:
+                    raise RuntimeError(f"Gemini API error ({resp.status_code}): {resp.text[:300]}")
+                for raw_line in resp.iter_lines(decode_unicode=True):
+                    if not raw_line or not raw_line.startswith("data:"):
+                        continue
+                    data_str = raw_line[5:].strip()
+                    if not data_str or data_str == "[DONE]":
+                        continue
+                    try:
+                        event = json.loads(data_str)
+                        parts = (
+                            event.get("candidates", [{}])[0]
+                            .get("content", {})
+                            .get("parts", [])
+                        )
+                        for part in parts:
+                            token = part.get("text", "")
+                            if token:
+                                yield token
+                    except (json.JSONDecodeError, IndexError, KeyError):
+                        continue
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(f"Failed to reach Gemini API: {exc}") from exc
+
+    def stream_answer(
+        self,
+        question: str,
+        retrieved_chunks: Sequence[Dict],
+        chat_history: Optional[Sequence[Dict]] = None,
+    ) -> Generator[str, None, None]:
+        """Yield response tokens incrementally from the active LLM backend."""
+        if not retrieved_chunks:
+            yield (
+                "I could not find relevant content in the currently selected PDF documents. "
+                "Please upload and index a PDF, or try rephrasing your question."
+            )
+            return
+
+        messages = self.build_messages(question, retrieved_chunks, chat_history)
+        if self.provider == "groq":
+            yield from self._stream_groq(messages)
+        elif self.provider == "gemini":
+            yield from self._stream_gemini(messages)
+        else:
+            yield from self._stream_ollama(messages)
 
     def answer(
         self,

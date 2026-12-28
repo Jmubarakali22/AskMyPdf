@@ -18,10 +18,12 @@ import streamlit as st
 
 from auth import AuthManager
 from chatbot import (
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_GROQ_MODEL,
     DEFAULT_LLM_MODEL,
     ChatHistoryDB,
     RAGChatbot,
-    check_ollama_status,
+    check_backend_status,
     group_page_references,
     summarize_sources,
 )
@@ -1081,39 +1083,60 @@ def render_sidebar(
             unsafe_allow_html=True,
         )
 
-        # ── Live Backend Status ────────────────────────────────────────────
-        ollama_status = check_ollama_status(DEFAULT_LLM_MODEL)
-        installed_models = ollama_status["installed_models"]
+        # ── Live Backend Status (Ollama / Groq / Gemini) ───────────────────
+        backend_status = check_backend_status(DEFAULT_LLM_MODEL)
+        available_providers = backend_status["available_providers"]
+        provider_labels = {
+            "ollama": "Ollama (Local)",
+            "groq": "Groq Cloud",
+            "gemini": "Google Gemini",
+        }
+        badge_labels = {
+            "ollama": "Local AI Online",
+            "groq": "Groq AI Online",
+            "gemini": "Gemini AI Online",
+        }
 
-        if not ollama_status["running"]:
+        active_provider = backend_status["active_provider"] or "ollama"
+        if not available_providers:
             st.markdown(
-                '<span class="amp-pill amp-pill-err"><span class="amp-dot"></span>Ollama Offline</span>',
-                unsafe_allow_html=True,
-            )
-        elif not ollama_status["model_ready"] and not installed_models:
-            st.markdown(
-                '<span class="amp-pill amp-pill-warn"><span class="amp-dot"></span>Model Missing</span>',
+                '<span class="amp-pill amp-pill-err"><span class="amp-dot"></span>No AI Engine Ready</span>',
                 unsafe_allow_html=True,
             )
         else:
+            if len(available_providers) > 1:
+                active_provider = st.selectbox(
+                    "AI Provider",
+                    options=available_providers,
+                    format_func=lambda p: provider_labels.get(p, p),
+                    index=0,
+                    help="Switch between local Ollama and configured free cloud APIs.",
+                )
             st.markdown(
-                '<span class="amp-pill amp-pill-ok"><span class="amp-dot"></span>Local AI Online</span>',
+                f'<span class="amp-pill amp-pill-ok"><span class="amp-dot"></span>'
+                f"{badge_labels.get(active_provider, 'AI Online')}</span>",
                 unsafe_allow_html=True,
             )
 
         selected_model = DEFAULT_LLM_MODEL
-        if installed_models:
-            default_idx = 0
-            for i, name in enumerate(installed_models):
-                if name == DEFAULT_LLM_MODEL or name.startswith(f"{DEFAULT_LLM_MODEL}:"):
-                    default_idx = i
-                    break
-            selected_model = st.selectbox(
-                "Language Model",
-                options=installed_models,
-                index=default_idx,
-                help="Select a locally installed Ollama model.",
-            )
+        if active_provider == "ollama":
+            installed_models = backend_status["installed_models"]
+            if installed_models:
+                default_idx = 0
+                for i, name in enumerate(installed_models):
+                    if name == DEFAULT_LLM_MODEL or name.startswith(f"{DEFAULT_LLM_MODEL}:"):
+                        default_idx = i
+                        break
+                selected_model = st.selectbox(
+                    "Language Model",
+                    options=installed_models,
+                    index=default_idx,
+                    help="Select a locally installed Ollama model.",
+                )
+        elif active_provider == "groq":
+            selected_model = backend_status.get("groq_model") or DEFAULT_GROQ_MODEL
+        elif active_provider == "gemini":
+            selected_model = backend_status.get("gemini_model") or DEFAULT_GEMINI_MODEL
 
         # ── Upload Documents ───────────────────────────────────────────────
         st.markdown('<div class="amp-label">Upload Documents</div>', unsafe_allow_html=True)
@@ -1300,7 +1323,8 @@ def render_sidebar(
         )
 
     return {
-        "ollama_status": ollama_status,
+        "backend_status": backend_status,
+        "provider": active_provider,
         "model_name": selected_model,
         "top_k": top_k,
         "min_score": min_score,
@@ -1309,17 +1333,15 @@ def render_sidebar(
     }
 
 
-def render_onboarding(documents: List[Dict], ollama_status: Dict) -> Optional[str]:
+def render_onboarding(documents: List[Dict], backend_status: Dict) -> Optional[str]:
     """Show clean onboarding steps or clickable starter questions."""
-    if not ollama_status["running"]:
+    if not backend_status["available_providers"]:
         st.warning(
-            "**Ollama is not running.** Start Ollama or run `ollama serve`, "
-            f"and make sure `{DEFAULT_LLM_MODEL}` is installed (`ollama pull {DEFAULT_LLM_MODEL}`)."
-        )
-    elif not ollama_status["model_ready"] and not ollama_status["installed_models"]:
-        st.warning(
-            f"**Model `{DEFAULT_LLM_MODEL}` is not installed yet.** "
-            f"Run `ollama pull {DEFAULT_LLM_MODEL}`, then refresh this page."
+            "**No AI engine is connected yet.**\n\n"
+            "- **Running locally:** Start Ollama (`ollama serve`) and run `ollama pull qwen2.5:1.5b`.\n"
+            "- **On Streamlit Cloud:** Open *Manage app → Settings → Secrets* and add either:\n"
+            '  - `GROQ_API_KEY = "your_free_groq_key"` *(from console.groq.com/keys)*\n'
+            '  - `GEMINI_API_KEY = "your_free_gemini_key"` *(from aistudio.google.com/apikey)*'
         )
 
     if not documents:
@@ -1439,7 +1461,7 @@ def main() -> None:
     assistant_avatar = str(LOGO_PATH) if LOGO_PATH.exists() else "📄"
     clicked_suggestion: Optional[str] = None
     if not messages:
-        clicked_suggestion = render_onboarding(documents, settings["ollama_status"])
+        clicked_suggestion = render_onboarding(documents, settings["backend_status"])
     else:
         for msg in messages:
             avatar = "🧑" if msg["role"] == "user" else assistant_avatar
@@ -1478,6 +1500,7 @@ def main() -> None:
                 chatbot = RAGChatbot(
                     model_name=settings["model_name"],
                     temperature=settings["temperature"],
+                    provider=settings["provider"],
                 )
                 if not retrieved:
                     assistant_reply = (
