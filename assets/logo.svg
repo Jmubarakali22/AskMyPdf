@@ -1,0 +1,37 @@
+<svg width="512" height="512" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <!-- Matte obsidian squircle -->
+  <rect width="512" height="512" rx="128" fill="#171717"/>
+  <rect x="6" y="6" width="500" height="500" rx="122" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="4"/>
+
+  <!-- Smooth geometric folded-page + chat-bubble mark -->
+  <path
+    d="M174 118
+       H286
+       L362 194
+       V332
+       C362 362.928 336.928 388 306 388
+       H228
+       L156 426
+       C149 429.6 142 424.5 142 416.8
+       V352
+       V150
+       C142 132.327 156.327 118 174 118Z"
+    stroke="#FFFFFF"
+    stroke-width="24"
+    stroke-linejoin="round"
+    stroke-linecap="round"
+  />
+
+  <!-- Crisp folded corner -->
+  <path
+    d="M284 122 V176 C284 189.255 294.745 200 308 200 H358"
+    stroke="#FFFFFF"
+    stroke-width="22"
+    stroke-linejoin="round"
+    stroke-linecap="round"
+  />
+
+  <!-- Minimal knowledge lines -->
+  <path d="M202 252 H302" stroke="#FFFFFF" stroke-width="22" stroke-linecap="round"/>
+  <path d="M202 304 H264" stroke="#FFFFFF" stroke-width="22" stroke-linecap="round"/>
+</svg>
